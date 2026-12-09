@@ -4,6 +4,7 @@ import { canonical, demand, key, sha256, shape, validHex, VisitFault } from '../
 import { validateSituation } from '../native/collection.js';
 import { auditTape } from '../review/findings.js';
 import { BYTE_LIMIT, readTape } from '../wire/reader.js';
+import { encodeForensicEvidence, FORENSIC_VERSION, verifyForensicEvidence } from './forensic-envelope.js';
 
 export const VERSION = 'visit-witness/evidence-1';
 const BASE64_LIMIT = Math.ceil(BYTE_LIMIT / 3) * 4;
@@ -79,6 +80,7 @@ export function verifyEvidence(body, expectedId) {
 }
 
 export function encodeEvidence(body) {
+  if (body && body.format === FORENSIC_VERSION) return encodeForensicEvidence(body);
   verifyEvidence(body, body.id);
   const text = canonical({ digest: sha256(canonical(body)), body }) + '\n';
   demand(Buffer.byteLength(text) <= MAX_ARCHIVE, 'ARCHIVE', 'Evidence exceeds storage budget');
@@ -97,6 +99,9 @@ export function decodeEvidence(text, id) {
   shape(envelope, ['body', 'digest'], 'evidence envelope');
   validHex(envelope.digest, 64, 'archive digest');
   demand(envelope.digest === sha256(canonical(envelope.body)), 'ARCHIVE', 'Archive digest mismatch');
+  if (envelope.body && envelope.body.format === FORENSIC_VERSION) {
+    return verifyForensicEvidence(envelope.body, id);
+  }
   return verifyEvidence(envelope.body, id);
 }
 

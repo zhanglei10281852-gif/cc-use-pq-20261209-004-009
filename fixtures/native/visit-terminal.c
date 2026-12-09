@@ -12,6 +12,18 @@
 enum { OPEN = 1, GRANT, REVOKE, ARRIVE, VERIFY, DEPART, CLOSE, END };
 enum { OFFICE = 1, TERMINAL, WITNESS };
 
+/* Congestion load: background companion visits emitted in one tight burst.
+ * 900 visits x 6 frames + the two focus groups (14 frames) = 5414 frames,
+ * 173248 raw bytes, which is larger than the fixed 128 KiB evidence budget. */
+#define BG_VISITS 900
+#define FOCUS_A 41u
+#define FOCUS_B 42u
+#define TICKET_A 91u
+#define TICKET_B 92u
+#define BG_VISIT_BASE 1000u
+#define BG_TICK_BASE 1000u
+#define BG_TICK_STEP 12u
+
 struct action {
     uint8_t kind;
     uint32_t visit;
@@ -119,29 +131,73 @@ int main(int argc, char **argv) {
     int missing = strcmp(scenario, "unconfirmed") == 0;
     int late = strcmp(scenario, "late") == 0;
     int parallel = strcmp(scenario, "parallel") == 0;
-    if (!revoked && !missing && !late && !parallel && strcmp(scenario, "routine") != 0) return 64;
+    int paired = strcmp(scenario, "paired") == 0;
+    int congested = strcmp(scenario, "congested") == 0;
+    if (!revoked && !missing && !late && !parallel && !paired && !congested &&
+        strcmp(scenario, "routine") != 0) return 64;
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 74;
     struct control terminal = worker(TERMINAL, -1);
     struct control witness = worker(WITNESS, terminal.out);
     uint32_t seq = 0;
     uint32_t arrival = late ? 1700 : 400;
     uint32_t visits = parallel ? 2 : 1;
+    int load = paired || congested;
+    if (congested) visits = BG_VISITS + 2u;
+    else if (paired) visits = 2;
     int ok = terminal.pid > 0 && witness.pid > 0;
-    if (ok) ok = office(&seq, OPEN, 41, 0, 100, 2000)
-              && office(&seq, GRANT, 41, 91, 200, 1100);
-    if (ok && parallel) ok = office(&seq, OPEN, 42, 0, 210, 2200)
-                          && office(&seq, GRANT, 42, 92, 260, 1800);
-    if (ok && revoked) ok = office(&seq, REVOKE, 41, 91, 300, 0);
-    if (ok) ok = send_worker(terminal, ARRIVE, 41, 91, arrival, 0);
-    if (ok && !missing) ok = send_worker(witness, VERIFY, 41, 91, arrival + 40, 0);
-    if (ok && parallel) ok = send_worker(terminal, ARRIVE, 42, 92, 520, 0)
-                          && send_worker(terminal, DEPART, 42, 92, 825, 0);
-    if (ok) ok = send_worker(terminal, DEPART, 41, 91, arrival + 200, 0)
-              && office(&seq, CLOSE, 41, 0, 2000, 0);
-    if (ok && parallel) ok = office(&seq, CLOSE, 42, 0, 2200, 0);
+
+    if (load) {
+        /* The two focus groups run on the same bench. Group 41/ticket 91 is
+         * revoked at tick 300 before its arrival; group 42/ticket 92 keeps a
+         * complete, independently ticketed chain and stays inside its grant. */
+        if (ok) ok = office(&seq, OPEN, FOCUS_A, 0, 100, 2000)
+                  && office(&seq, GRANT, FOCUS_A, TICKET_A, 200, 1100)
+                  && office(&seq, OPEN, FOCUS_B, 0, 210, 2200)
+                  && office(&seq, GRANT, FOCUS_B, TICKET_B, 260, 1800)
+                  && office(&seq, REVOKE, FOCUS_A, TICKET_A, 300, 0);
+        if (ok) ok = send_worker(terminal, ARRIVE, FOCUS_A, TICKET_A, 400, 0)
+                  && send_worker(witness, VERIFY, FOCUS_A, TICKET_A, 440, 0)
+                  && send_worker(terminal, ARRIVE, FOCUS_B, TICKET_B, 520, 0)
+                  && send_worker(witness, VERIFY, FOCUS_B, TICKET_B, 560, 0)
+                  && send_worker(terminal, DEPART, FOCUS_A, TICKET_A, 600, 0)
+                  && send_worker(terminal, DEPART, FOCUS_B, TICKET_B, 825, 0);
+        if (ok) ok = office(&seq, CLOSE, FOCUS_A, 0, 2000, 0)
+                  && office(&seq, CLOSE, FOCUS_B, 0, 2200, 0);
+        if (congested) {
+            /* Real self-built receive load: a tight burst of complete
+             * background visits. Every frame is a valid VLOG frame with its
+             * own source sequence, so the raw stream genuinely crosses the
+             * 128 KiB evidence budget while the emitters keep running. */
+            for (uint32_t i = 0; ok && i < BG_VISITS; i++) {
+                uint32_t visit = BG_VISIT_BASE + i;
+                uint32_t ticket = 5000u + i;
+                uint32_t t = BG_TICK_BASE + i * BG_TICK_STEP;
+                ok = office(&seq, OPEN, visit, 0, t, t + 2000)
+                  && office(&seq, GRANT, visit, ticket, t + 60, t + 1600)
+                  && send_worker(terminal, ARRIVE, visit, ticket, t + 120, 0)
+                  && send_worker(witness, VERIFY, visit, ticket, t + 160, 0)
+                  && send_worker(terminal, DEPART, visit, ticket, t + 280, 0)
+                  && office(&seq, CLOSE, visit, 0, t + 320, 0);
+            }
+        }
+    } else {
+        if (ok) ok = office(&seq, OPEN, 41, 0, 100, 2000)
+                  && office(&seq, GRANT, 41, 91, 200, 1100);
+        if (ok && parallel) ok = office(&seq, OPEN, 42, 0, 210, 2200)
+                              && office(&seq, GRANT, 42, 92, 260, 1800);
+        if (ok && revoked) ok = office(&seq, REVOKE, 41, 91, 300, 0);
+        if (ok) ok = send_worker(terminal, ARRIVE, 41, 91, arrival, 0);
+        if (ok && !missing) ok = send_worker(witness, VERIFY, 41, 91, arrival + 40, 0);
+        if (ok && parallel) ok = send_worker(terminal, ARRIVE, 42, 92, 520, 0)
+                              && send_worker(terminal, DEPART, 42, 92, 825, 0);
+        if (ok) ok = send_worker(terminal, DEPART, 41, 91, arrival + 200, 0)
+                  && office(&seq, CLOSE, 41, 0, 2000, 0);
+        if (ok && parallel) ok = office(&seq, CLOSE, 42, 0, 2200, 0);
+    }
     int terminal_ok = stop_worker(terminal);
     int witness_ok = stop_worker(witness);
-    if (ok && terminal_ok && witness_ok) ok = office(&seq, END, 0, 0, 2300, visits);
+    uint32_t end_tick = congested ? 13000u : 2300u;
+    if (ok && terminal_ok && witness_ok) ok = office(&seq, END, 0, 0, end_tick, visits);
     else ok = 0;
     if (!ok) fprintf(stderr, "terminal record delivery failed\n");
     return ok ? 0 : 74;

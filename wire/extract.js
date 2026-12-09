@@ -1,5 +1,6 @@
 import { demand, int, sha256 } from '../lib/contract.js';
 import { MAX_FRAMES, RECORD_SIZE } from './record.js';
+import { FORENSIC_VERSION } from '../ledger/forensic-envelope.js';
 
 function recordsByPhysicalFrame(tape) {
   const records = new Map(tape.records.map((record) => [record.frame, record]));
@@ -31,7 +32,53 @@ function inventory(entries, first, last) {
   return result;
 }
 
+function extractForensicFrames(body, { first, last = first }) {
+  int(first, 1, 0xffffffff, 'first frame');
+  int(last, first, 0xffffffff, 'last frame');
+  const receivedFrames = body.received.frames;
+  demand(last <= receivedFrames, 'INPUT', 'Tape does not contain all selected frames');
+  const raw = Buffer.from(body.tapeBase64, 'base64');
+  const slotByPhysical = new Map();
+  body.frames.forEach((event, slot) => slotByPhysical.set(event.frame, slot));
+  slotByPhysical.set(body.end.frame, body.frames.length);
+
+  const parts = [];
+  const inventory = [];
+  const missing = [];
+  for (let physical = first; physical <= last; physical += 1) {
+    const slot = slotByPhysical.get(physical);
+    if (slot === undefined) {
+      const dropped = body.coverage.dropped.find((entry) => entry.physical === physical);
+      missing.push({ frame: physical, retained: false,
+        ...(dropped ? { kind: dropped.kind, actor: dropped.actor, sequence: dropped.sequence,
+          visit: dropped.visit, reason: dropped.reason } : {}) });
+      continue;
+    }
+    const bytes = raw.subarray(slot * RECORD_SIZE, slot * RECORD_SIZE + RECORD_SIZE);
+    parts.push(bytes);
+    const record = physical === body.end.frame ? body.end : body.frames[slot];
+    inventory.push({ frame: physical, actor: record.actor, sequence: record.sequence, visit: record.visit,
+      kind: record.kind, original: physical, slot });
+  }
+  const bytes = Buffer.concat(parts);
+  return {
+    id: body.id,
+    format: 'visit-witness/physical-frames-1',
+    forensic: true,
+    policy: body.policy,
+    source: { buildId: body.origin.buildId, tapeSha256: body.tapeSha256,
+      receivedFrameCount: receivedFrames, retainedFrameCount: body.frames.length + 1 },
+    extent: { first, last, count: last - first + 1, retainedCount: inventory.length, missingCount: missing.length },
+    view: missing.length === 0 && first === 1 && last === receivedFrames ? 'entire-received-range' : 'fragment',
+    sha256: sha256(bytes),
+    base64: bytes.toString('base64'),
+    records: inventory,
+    missing,
+  };
+}
+
 export function extractFrames(body, tape, { first, last = first }) {
+  if (body.format === FORENSIC_VERSION) return extractForensicFrames(body, { first, last });
   const extent = rangeFor(tape, first, last);
   const raw = Buffer.from(body.tapeBase64, 'base64');
   const bytes = raw.subarray(extent.offset, extent.offset + extent.length);

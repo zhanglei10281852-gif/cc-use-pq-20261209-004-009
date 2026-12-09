@@ -3,7 +3,6 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dispatch } from './visit.js';
-
 const directory = await mkdtemp(join(tmpdir(), 'visit-witness-accept-'));
 const run = (command, ...args) => dispatch([command, '--cabinet', directory, ...args]);
 
@@ -58,7 +57,28 @@ try {
   assert.equal(source.sources.find(({ actor }) => actor === 'terminal').clockOrderMatchesReceipt, false);
   const qualified = await run('qualify', '--anchor', 'routine');
   assert.equal(qualified.result, 'qualified-for-fixture');
-  console.log(JSON.stringify({ proof, source, qualified, compiledArtifacts: await dispatch(['artifact']), reports: reports.map(synopsis),
+  const forensic = await run('bench', '--prefix', 'accept');
+  assert.equal(forensic.format, 'visit-witness/forensic-contrast-1');
+  assert.equal(forensic.budget.bytes, 128 * 1024);
+  assert.equal(forensic.ok, true, forensic.checks.filter((check) => !check.ok).map((check) => check.name).join(','));
+  assert.equal(forensic.cases.congested.capacity.receivedBytes, 173_248);
+  assert.equal(forensic.cases.congested.capacity.retainedBytes, 128 * 1024);
+  assert.equal(forensic.cases.congested.groups.find((group) => group.visit === 41).result, 'outside-authority');
+  assert.equal(forensic.cases.congested.groups.find((group) => group.visit === 42).result, 'confirmed');
+  assert.equal(forensic.cases.tail.questions.revocation.status, 'received-but-not-preserved');
+  const forensicReview = await run('review', '--id', 'accept-congested', '--limit', '2');
+  assert.equal(forensicReview.format, 'visit-witness/forensic-report-1');
+  assert.equal(forensicReview.questions.revocation.status, 'issued-and-preserved');
+  const forensicFrame = await run('frame', '--id', 'accept-congested', '--number', '5');
+  assert.equal(forensicFrame.executed.kind, 'revoke');
+  assert.equal(forensicFrame.executed.bytes.length, 64);
+  console.log(JSON.stringify({ proof, source, qualified, forensic: {
+    ok: forensic.ok, budget: forensic.budget, checks: forensic.checks.map(({ name, ok }) => ({ name, ok })),
+    cases: Object.fromEntries(Object.entries(forensic.cases).map(([key, value]) => [key, {
+      status: value.status, counts: value.counts, capacity: value.capacity,
+      groups: value.groups.map((group) => ({ visit: group.visit, result: group.result, ticket: group.ticket })),
+    }])),
+  }, compiledArtifacts: await dispatch(['artifact']), reports: reports.map(synopsis),
     contrast: comparison.reports.map(({ visit, changed }) => ({ visit, changed })),
     reconstruction: record, reproduced: { sameFindings: rerun.result, samePhysicalBytes: rerun.rawMatch } }));
 } finally {

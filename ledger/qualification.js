@@ -1,4 +1,5 @@
 import { demand, int, key } from '../lib/contract.js';
+import { FORENSIC_VERSION } from './forensic-envelope.js';
 
 const CAT = {
   routine: { label: 'confirm-in-window', expected: ['confirmed'] },
@@ -53,6 +54,7 @@ function initial(ref) {
     referent: { situation: ref.situation, status: ref.review.status },
     unreadable: [],
     otherProvenance: [],
+    bounded: [],
     controls: Object.entries(CAT).map(([situation, row]) => slotFor(situation, row)),
   };
 }
@@ -74,6 +76,14 @@ async function acceptEntry(cabinet, ledger, book, seen, item) {
     ({ body } = await cabinet.get(item.id));
   } catch (error) {
     ledger.unreadable.push({ id: item.id, reason: error.code ?? 'STORE' });
+    return;
+  }
+  if (body.format === FORENSIC_VERSION) {
+    ledger.bounded.push({
+      id: item.id, situation: body.situation, policy: body.policy,
+      status: body.review.status, budgetBytes: body.budget?.bytes ?? null,
+      capacityStatus: body.coverage?.capacity?.status ?? null,
+    });
     return;
   }
   const mismatch = scope(ledger, body);

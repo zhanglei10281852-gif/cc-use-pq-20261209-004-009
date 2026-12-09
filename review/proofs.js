@@ -1,4 +1,5 @@
 import { int } from '../lib/contract.js';
+import { FORENSIC_VERSION } from '../ledger/forensic-envelope.js';
 
 const stages = ['arrival', 'confirmation', 'departure'];
 
@@ -54,8 +55,56 @@ function initialRecord(tape, frame) {
   return tape.records.find((event) => event.frame === frame);
 }
 
+function explainForensicFrame(body, tape, frame) {
+  if (frame > tape.physicalFrames) return { frame, found: false };
+  const raw = Buffer.from(body.tapeBase64, 'base64');
+  const slotIndex = body.frames.findIndex((event) => event.frame === frame);
+  let record;
+  let slot;
+  if (slotIndex >= 0) {
+    record = body.frames[slotIndex];
+    slot = slotIndex;
+  } else if (body.end?.frame === frame) {
+    record = body.end;
+    slot = body.frames.length;
+  } else {
+    const dropped = body.coverage?.dropped?.find((entry) => entry.physical === frame);
+    if (dropped) {
+      return {
+        frame, found: false, retained: false,
+        capacity: { policy: body.policy, ...dropped },
+      };
+    }
+    return { frame, found: false };
+  }
+  const bytes = raw.subarray(slot * 32, slot * 32 + 32).toString('hex');
+  if (record.kind === 'end') {
+    return {
+      frame, found: true, format: body.format, type: 'batch-end',
+      executed: { ...record, bytes },
+      distinctRecords: body.review.stream.distinctRecords,
+      declaredVisits: record.detail,
+      coverage: { policy: body.policy, retained: true, slot },
+    };
+  }
+  const finding = body.review.visits.find(({ visit }) => visit === record.visit);
+  const scopeAtEvent = finding ? boundaries(finding, record.tick) : { authority: 'unknown', available: [] };
+  const decision = finding
+    ? relevantDecision(finding, record.frame, record.tick)
+    : { assessment: 'not-verifiable', role: null, affected: [] };
+  const related = finding ? finding.timeline.filter((event) =>
+    event.frame !== record.frame && (event.ticket === record.ticket || event.actor === 'office')).map(premise) : [];
+  return {
+    frame, found: true, format: body.format, type: 'record',
+    executed: { ...record, bytes },
+    scopeAtEvent, decision, related,
+    coverage: { policy: body.policy, retained: true, slot },
+  };
+}
+
 export function explainFrame(body, tape, frame) {
-  int(frame, 1, 4096, 'frame number');
+  int(frame, 1, 0xffffffff, 'frame number');
+  if (body.format === FORENSIC_VERSION) return explainForensicFrame(body, tape, frame);
   if (frame > tape.physicalFrames) return { frame, found: false };
   const raw = Buffer.from(body.tapeBase64, 'base64');
   const direct = initialRecord(tape, frame);
